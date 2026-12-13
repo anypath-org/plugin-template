@@ -1,0 +1,11 @@
+{
+  "apiVersion": 1,
+  "id": "org.example.reading",
+  "name": "阅读计数",
+  "description": "记录读完的书本数量。",
+  "version": "1.0.0",
+  "view": "counter",
+  "permissions": [
+    "storage"
+  ]
+}
