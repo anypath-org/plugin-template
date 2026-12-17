@@ -1,4 +1,5 @@
-// API 1. Only the isolated worker interprets script packages.
+// API 1. Script packages run in an interpreter inside a worker. Web packages
+// run their own document in a sandboxed frame (docs/decisions/0010).
 export const nativePermissions = {
   "clipboard.read": "经确认读取剪贴板文本",
   "clipboard.write": "经确认复制文本",
@@ -8,26 +9,11 @@ export const nativePermissions = {
 export type NativeOperation = keyof typeof nativePermissions;
 export const permissions = {
   ...nativePermissions,
-  "cloud.read": "查看网盘文件和自动下载目录",
-  "cloud.refresh": "手动刷新网盘",
-  "local.read": "查看下载设备的文件",
-  "files.open": "预览文件和另存到当前设备",
-  "tasks.read": "查看下载进度和历史",
-  "download.start": "手动发起和重试下载",
-  "records.read": "显示导入记录详情",
   "shortcuts.manage": "管理本机全局快捷键，停用时将关闭所有映射",
   storage: "读写此插件在本机的私有数据",
-  "records.summary": "读取最近记录数量",
-  "device.summary": "读取设备在线状态及任务数量",
+  services: "访问账号内设备的服务",
 } as const;
 export type Permission = keyof typeof permissions;
-const views = {
-  note: "storage",
-  counter: "storage",
-  records: "records.summary",
-  device: "device.summary",
-  calculator: null,
-} as const;
 export const systems = ["web", "windows", "macos", "linux", "android"] as const;
 export const architectures = ["x64", "arm64"] as const;
 export type Target = {
@@ -45,28 +31,14 @@ type Base = {
   version: string;
   description: string;
   permissions: Permission[];
-};
-export type FileBlock = {
-  type: "files";
-  source: "cloud" | "local" | "tasks";
-  actions: ("refresh" | "download" | "preview" | "save")[];
-  empty: string;
-  metric?: string;
-  recent?: number;
-};
-export type RecordBlock = {
-  type: "records";
-  limit: number;
-  empty: string;
-  metric?: string;
-  recent?: number;
+  // Plugins of the same publisher this one takes over (openspec
+  // merge-file-plugins): installing it removes them from the space and a
+  // native plugin inherits their private data.
+  replaces?: string[];
 };
 export type ShortcutBlock = { type: "shortcuts"; from: string; to: string };
 export type Block =
-  | FileBlock
-  | RecordBlock
-  | ShortcutBlock
-  | { type: "text"; title: string; body: string };
+  ShortcutBlock | { type: "text"; title: string; body: string };
 export type ScriptManifest = Base & {
   apiVersion: 1;
   view: "script";
@@ -75,15 +47,67 @@ export type ScriptManifest = Base & {
   js: string;
   wasm?: string;
 };
+const pageIcons = [
+  "cloud",
+  "folder",
+  "tasks",
+  "chart",
+  "sync",
+  "keys",
+  "book",
+] as const;
+type PageIcon = (typeof pageIcons)[number];
+export type WebManifest = Base & {
+  apiVersion: 1;
+  view: "web";
+  icon?: PageIcon;
+  html: string;
+  // Device services the plugin may call, with the "services" permission.
+  services?: string[];
+};
+// Native plugins ship a program per target and a view (docs/decisions/0011).
+// Only the official publisher is accepted. A plugin that lists `platforms`
+// also installs where it ships no program, running only its view.
+export const programTargets = [
+  "windows-x64",
+  "macos-arm64",
+  "macos-x64",
+  "linux-x64",
+  "linux-arm64",
+] as const;
+export type Program = { url: string; size: number; sha256: string };
+export type NativeManifest = Base & {
+  apiVersion: 1;
+  view: "native";
+  icon?: PageIcon;
+  html: string;
+  services?: string[];
+  programs: Partial<Record<(typeof programTargets)[number], Program>>;
+};
+export const programPrefix = "https://releases.anypath.org/plugins/";
+const serviceName = /^[a-z][a-z0-9-]{1,31}$/;
+function validServices(list: unknown) {
+  return (
+    Array.isArray(list) &&
+    list.length <= 8 &&
+    new Set(list).size === list.length &&
+    list.every(
+      (s) => typeof s === "string" && serviceName.test(s) && s !== "info",
+    )
+  );
+}
+// Markup of a web view. Other views keep their whole package within 48 KiB.
+export const webLimit = 512 * 1024;
 export type Manifest = Base &
   (
     | ScriptManifest
-    | { apiVersion: 1; view: keyof typeof views; wasm?: string }
+    | WebManifest
+    | NativeManifest
     | {
         apiVersion: 1;
         view: "page";
         sidebar?: false;
-        icon: "cloud" | "folder" | "tasks" | "chart" | "sync" | "keys" | "book";
+        icon: PageIcon;
         blocks: Block[];
       }
   );
@@ -100,6 +124,8 @@ export type Verified = {
 export type Installed = {
   current: Verified;
   previous?: Verified;
+  // Service names the user allowed a web view to call.
+  services?: string[];
   previousData?: string;
   blocked?: string;
   pinned?: string;
@@ -107,8 +133,8 @@ export type Installed = {
   grants: Permission[];
   data: string;
 };
-function bytes(s: string) {
-  if (typeof s !== "string" || !s || s.length > 65536)
+function bytes(s: string, limit = 65536) {
+  if (typeof s !== "string" || !s || s.length > limit)
     throw Error("无效插件包");
   return Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 }
@@ -126,9 +152,7 @@ function invalid(): never {
 function validateBlocks(m: Extract<Manifest, { view: "page" }>) {
   if (
     m.view !== "page" ||
-    !["cloud", "folder", "tasks", "chart", "sync", "keys", "book"].includes(
-      m.icon,
-    ) ||
+    !pageIcons.includes(m.icon) ||
     !Array.isArray(m.blocks) ||
     !m.blocks.length ||
     m.blocks.length > 12
@@ -164,44 +188,8 @@ function validateBlocks(m: Extract<Manifest, { view: "page" }>) {
       required.add("shortcuts.manage");
       continue;
     }
-    if (
-      !text(b.empty, 48) ||
-      (b.metric !== undefined && !text(b.metric, 16)) ||
-      (b.recent !== undefined &&
-        (!Number.isInteger(b.recent) || b.recent < 1 || b.recent > 8))
-    )
-      invalid();
-    if (b.type === "records") {
-      if (
-        !keys(b, "type", "empty", "metric", "recent", "limit") ||
-        !Number.isInteger(b.limit) ||
-        b.limit < 1 ||
-        b.limit > 100
-      )
-        invalid();
-      required.add("records.read");
-      continue;
-    }
-    if (
-      b.type !== "files" ||
-      !keys(b, "type", "source", "actions", "empty", "metric", "recent") ||
-      !["cloud", "local", "tasks"].includes(b.source) ||
-      (b.recent !== undefined && b.source !== "tasks") ||
-      !Array.isArray(b.actions) ||
-      b.actions.length > 4 ||
-      new Set(b.actions).size !== b.actions.length
-    )
-      invalid();
-    required.add(`${b.source}.read`);
-    for (const action of b.actions) {
-      if (action === "refresh" && b.source === "cloud")
-        required.add("cloud.refresh");
-      else if (action === "download" && b.source !== "local")
-        required.add("download.start");
-      else if (action === "preview" || action === "save")
-        required.add("files.open");
-      else invalid();
-    }
+    // File and record blocks went away with the plugins that used them.
+    invalid();
   }
   if (m.id === shortcutID && !required.has("shortcuts.manage")) invalid();
   if (
@@ -223,6 +211,7 @@ export function validate(m: Manifest) {
     "version",
     "view",
     "permissions",
+    "replaces",
   ];
   if (
     !m ||
@@ -249,6 +238,21 @@ export function validate(m: Manifest) {
       invalid();
   }
   if (m.changelog !== undefined && !text(m.changelog, 512)) invalid();
+  if (
+    m.replaces !== undefined &&
+    (!Array.isArray(m.replaces) ||
+      !m.replaces.length ||
+      m.replaces.length > 4 ||
+      new Set(m.replaces).size !== m.replaces.length ||
+      m.replaces.some(
+        (id) =>
+          typeof id !== "string" ||
+          !text(id, 80) ||
+          !/^([a-z][a-z0-9-]*\.)+[a-z][a-z0-9-]*$/.test(id) ||
+          id === m.id,
+      ))
+  )
+    invalid();
   if (
     m.engines !== undefined &&
     (!m.engines ||
@@ -279,6 +283,67 @@ export function validate(m: Manifest) {
       invalid();
     return m;
   }
+  if (m.view === "web") {
+    const asks = m.permissions.includes("services");
+    if (
+      !keys(m, ...base, "icon", "html", "services") ||
+      (m.services !== undefined && !validServices(m.services)) ||
+      asks !== (m.services !== undefined && m.services.length > 0) ||
+      (m.icon !== undefined && !pageIcons.includes(m.icon)) ||
+      typeof m.html !== "string" ||
+      !m.html.trim() ||
+      m.html.length > webLimit ||
+      // All code ships in the signed package. The frame's content policy
+      // enforces it; this only tells the author early.
+      /<script\b[^>]*\bsrc\s*=/i.test(m.html) ||
+      new Set(m.permissions).size !== m.permissions.length ||
+      m.permissions.some(
+        (k) =>
+          typeof k !== "string" ||
+          (k !== "storage" &&
+            k !== "services" &&
+            !Object.hasOwn(nativePermissions, k)),
+      )
+    )
+      invalid();
+    return m;
+  }
+  if (m.view === "native") {
+    const programs = m.programs as Record<string, Program> | undefined;
+    if (
+      !keys(m, ...base, "icon", "html", "services", "programs") ||
+      (m.icon !== undefined && !pageIcons.includes(m.icon)) ||
+      typeof m.html !== "string" ||
+      !m.html.trim() ||
+      m.html.length > webLimit ||
+      /<script\b[^>]*\bsrc\s*=/i.test(m.html) ||
+      (m.services !== undefined && !validServices(m.services)) ||
+      new Set(m.permissions).size !== m.permissions.length ||
+      m.permissions.some((k) => k !== "storage" && k !== "services") ||
+      // The view may call the services the plugin publishes.
+      (m.permissions.includes("services") && !m.services?.length) ||
+      !programs ||
+      typeof programs !== "object" ||
+      !Object.keys(programs).length ||
+      Object.entries(programs).some(
+        ([t, p]) =>
+          !(programTargets as readonly string[]).includes(t) ||
+          !p ||
+          !keys(p, "url", "size", "sha256") ||
+          typeof p.url !== "string" ||
+          !p.url.startsWith(programPrefix) ||
+          !/^[A-Za-z0-9._/-]+$/.test(p.url.slice(programPrefix.length)) ||
+          p.url.includes("..") ||
+          !Number.isSafeInteger(p.size) ||
+          p.size <= 0 ||
+          p.size > 2 ** 30 ||
+          typeof p.sha256 !== "string" ||
+          !/^[0-9a-f]{64}$/.test(p.sha256),
+      )
+    )
+      invalid();
+    return m;
+  }
   if (m.view === "page") {
     if (
       !keys(m, ...base, "icon", "blocks", "sidebar") ||
@@ -288,24 +353,9 @@ export function validate(m: Manifest) {
     validateBlocks(m);
     return m;
   }
-  if (
-    typeof m.view !== "string" ||
-    !Object.hasOwn(views, m.view) ||
-    !keys(m, ...base, "wasm")
-  )
-    invalid();
-  const required = views[m.view];
-  if (
-    !Array.isArray(m.permissions) ||
-    JSON.stringify(m.permissions) !== JSON.stringify(required ? [required] : [])
-  )
-    throw Error("权限与插件视图不匹配");
-  if (m.view === "calculator") {
-    if (!m.wasm || !calculatorBytes(m.wasm)) throw Error("不支持的计算模块");
-  } else if (m.wasm !== undefined) throw Error("此视图不支持计算模块");
-  return m;
+  invalid();
 }
-// Only stateless i32 arithmetic is accepted. One function, no imports,
+// Script views may attach a calculation module. Only stateless i32 arithmetic is accepted. One function, no imports,
 // memory, branches, calls or start function. v1 limits the body to 64 bytes.
 export function calculatorBytes(raw: string) {
   const code = bytes(raw);
@@ -330,6 +380,19 @@ export function calculatorBytes(raw: string) {
   }
   if (WebAssembly.validate(code)) return code;
 }
+// Official plugins withdrawn for redesign (openspec retire-plugins). Their
+// signed packages no longer install, and restore drops installed copies.
+// A redesigned plugin returns under a new ID.
+const retired = new Set([
+  "org.anypath.business.cloud",
+  "org.anypath.business.local",
+  "org.anypath.business.tasks",
+  "org.anypath.business.records",
+  "org.anypath.business.sync",
+  "org.anypath.device",
+  "org.anypath.digest",
+]);
+export class Retired extends Error {}
 export async function verify(source: Package): Promise<Verified> {
   if (
     !source ||
@@ -337,8 +400,9 @@ export async function verify(source: Package): Promise<Verified> {
     Object.keys(source).sort().join() !== "payload,publisher,signature"
   )
     throw Error("插件封装无效");
+  // Base64 of a web view: 512 KiB of markup may take three bytes a character.
   const pub = bytes(source.publisher),
-    payload = bytes(source.payload);
+    payload = bytes(source.payload, 2_200_000);
   const key = await crypto.subtle.importKey(
     "spki",
     pub,
@@ -367,18 +431,70 @@ export async function verify(source: Package): Promise<Verified> {
   const raw = JSON.parse(
     new TextDecoder("utf-8", { fatal: true }).decode(payload),
   );
+  if (retired.has(raw?.id)) throw new Retired("该插件已下架");
+  if (raw?.view !== "web" && raw?.view !== "native" && payload.length > 49152)
+    throw Error("无效插件包");
   // Legacy signed pages are decoded only after verification. Preserve source bytes.
   const manifest = validate(
     raw?.apiVersion === 2 && raw.view === "page"
       ? { ...raw, apiVersion: 1 }
       : raw,
   );
+  if (manifest.view === "native" && !nativePublisher(fingerprint))
+    throw Error("原生插件只接受 AnyPath 官方发布者，已拒绝安装");
   if (
     manifest.id.startsWith("org.anypath.business.") &&
-    (fingerprint !== businessPublisher || manifest.view !== "page")
+    (fingerprint !== businessPublisher || manifest.view === "script")
   )
     throw Error("业务插件发布者不匹配");
   return { source, manifest, fingerprint };
+}
+// Native programs run with the user's full access, so only the official
+// publisher is trusted. Test harnesses may name one more before the page
+// loads; the device program verifies every package again against its own
+// list, which release builds do not extend.
+function nativePublisher(fingerprint: string) {
+  const test = (globalThis as { __ANYPATH_TEST_PUBLISHER__?: unknown })
+    .__ANYPATH_TEST_PUBLISHER__;
+  return (
+    fingerprint === businessPublisher ||
+    (typeof test === "string" && test.length === 64 && fingerprint === test)
+  );
+}
+const declared = (m: Manifest) =>
+  m.view === "web" || m.view === "native" ? (m.services ?? []) : [];
+// Services a view may ask to call: those it declares, with the permission.
+const callable = (m: Manifest) =>
+  m.permissions.includes("services") ? declared(m) : [];
+// Whether a web or native view may call a device service.
+export function permitService(p: Installed, name: string) {
+  const m = p.current.manifest;
+  return (
+    permit(p, "services") &&
+    callable(m).includes(name) &&
+    !!p.services?.includes(name)
+  );
+}
+// Views that run in a frame keep their data when one becomes the other.
+const framed = (m: Manifest) => m.view === "web" || m.view === "native";
+// Whether a native plugin ships a program for this device.
+export function hasProgram(m: Manifest, t: Target) {
+  return (
+    m.view === "native" &&
+    ["windows", "macos", "linux"].includes(t.platform) &&
+    !!m.programs[`${t.platform}-${t.arch}` as keyof typeof m.programs]
+  );
+}
+// Installed plugins that `item` takes over: same publisher, listed in its
+// `replaces`.
+export function replacedBy(item: Verified, list: Installed[]) {
+  const ids = item.manifest.replaces ?? [];
+  return list.filter(
+    (p) =>
+      p.current.fingerprint === item.fingerprint &&
+      p.current.manifest.id !== item.manifest.id &&
+      ids.includes(p.current.manifest.id),
+  );
 }
 export function install(current: Verified, old?: Installed): Installed {
   if (old) {
@@ -395,9 +511,14 @@ export function install(current: Verified, old?: Installed): Installed {
     previous: old?.current,
     previousData: old?.data,
     grants: [...current.manifest.permissions],
+    services: framed(current.manifest)
+      ? [...callable(current.manifest)]
+      : undefined,
     enabled: old?.enabled ?? true,
     data:
-      old && old.current.manifest.view === current.manifest.view
+      old &&
+      (old.current.manifest.view === current.manifest.view ||
+        (framed(old.current.manifest) && framed(current.manifest)))
         ? old.data
         : "",
   };
@@ -414,6 +535,9 @@ export function rollback(p: Installed): Installed {
     blocked: undefined,
     grants: p.grants.filter((g) =>
       p.previous!.manifest.permissions.includes(g),
+    ),
+    services: p.services?.filter((s) =>
+      callable(p.previous!.manifest).includes(s),
     ),
   };
 }
@@ -443,6 +567,8 @@ function validRange(range: string) {
 }
 export function incompatibility(m: Manifest, t: Target) {
   if (m.apiVersion !== 1) return "插件 API 不兼容";
+  if (m.view === "native" && !m.platforms && !hasProgram(m, t))
+    return "不支持本机";
   if (
     (m.id === shortcutID && t.platform !== "windows") ||
     (m.platforms && !m.platforms.includes(t.platform))
@@ -453,13 +579,15 @@ export function incompatibility(m: Manifest, t: Target) {
     (t.arch === "unknown" || !m.architectures.includes(t.arch))
   )
     return "需要 " + m.architectures.join(" / ");
-  if (!semver.test(t.version)) return "无法识别客户端版本";
+  // Beta clients X.Y.Z-beta.N are judged as their upcoming X.Y.Z release.
+  const version = t.version.replace(/-beta\.[1-9]\d?$/, "");
+  if (!semver.test(version)) return "无法识别客户端版本";
   const range = m.engines?.anypath;
   if (
     range &&
     !range.split(" ").every((part) => {
       const [, op, v] = part.match(clause)!;
-      const n = compare(t.version, v);
+      const n = compare(version, v);
       return op === ">="
         ? n >= 0
         : op === ">"
@@ -491,6 +619,7 @@ export function safeUpgrade(old: Installed, item: Verified) {
     item.fingerprint === old.current.fingerprint &&
     old.current.manifest.id === item.manifest.id &&
     old.current.manifest.view === item.manifest.view &&
-    item.manifest.permissions.every((k) => old.grants.includes(k))
+    item.manifest.permissions.every((k) => old.grants.includes(k)) &&
+    callable(item.manifest).every((s) => !!old.services?.includes(s))
   );
 }
