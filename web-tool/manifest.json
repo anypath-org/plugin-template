@@ -1,0 +1,11 @@
+{
+  "apiVersion": 1,
+  "view": "web",
+  "id": "org.example.webnote",
+  "name": "网页便签",
+  "version": "1.0.0",
+  "engines": { "anypath": ">=1.0.10" },
+  "description": "网页视图示例：自绘界面，保存和复制一段文字。",
+  "icon": "book",
+  "permissions": ["storage", "clipboard.write"]
+}

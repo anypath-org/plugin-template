@@ -1,0 +1,14 @@
+{
+  "name": "anypath-plugin-template",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "test": "node --experimental-strip-types sdk/test.mjs"
+  },
+  "dependencies": {
+    "parse5": "8.1.1"
+  }
+}

@@ -18,9 +18,9 @@ export const permissions = {
   notifications: "显示和预约系统通知（仅电脑）",
   hotkeys: "注册下列全局快捷键，按下时通知此插件（仅电脑）",
 } as const;
-// Permissions of plugins that run by themselves; a native plugin may hold
-// only hotkeys of these, which its program receives (screenshot-plugin), and
-// notifications, which its program asks for (mail-plugin).
+// Permissions of plugins that run by themselves. A native plugin may hold all
+// but background: its program receives the hotkeys (screenshot-plugin) and
+// asks for notifications (mail-plugin), its page syncs (clouds-plugin).
 const webOnly = ["sync", "background", "notifications", "hotkeys"];
 export type Permission = keyof typeof permissions;
 export const systems = ["web", "windows", "macos", "linux", "android"] as const;
@@ -69,8 +69,20 @@ const pageIcons = [
   "camera",
   "mail",
   "terminal",
+  "server",
 ] as const;
-type PageIcon = (typeof pageIcons)[number];
+type IconName = (typeof pageIcons)[number];
+// One of the names above, or the plugin's own drawing: the data of one SVG
+// path on a 24×24 grid, which the host strokes like its own icons. Letters
+// other than path commands are refused, so it can be no markup or address.
+export type PluginIcon = IconName | `M${string}`;
+export const isIconName = (icon: PluginIcon): icon is IconName =>
+  (pageIcons as readonly string[]).includes(icon);
+const validIcon = (icon: unknown): icon is PluginIcon =>
+  typeof icon === "string" &&
+  icon.length <= 2048 &&
+  (isIconName(icon as PluginIcon) ||
+    /^M ?[-.\d][MmLlHhVvCcSsQqTtAaZz\d ,.+-]+$/.test(icon));
 // A global hotkey: the plugin names an action and a default key; the user
 // confirms or changes the key and the host registers it.
 export type Hotkey = { id: string; title: string; key: string };
@@ -114,7 +126,7 @@ function validHotkeys(list: unknown) {
 export type WebManifest = Base & {
   apiVersion: 1;
   view: "web";
-  icon?: PageIcon;
+  icon?: PluginIcon;
   html: string;
   hotkeys?: Hotkey[];
   // Device services the plugin may call, with the "services" permission. A
@@ -135,7 +147,7 @@ export type Program = { url: string; size: number; sha256: string };
 export type NativeManifest = Base & {
   apiVersion: 1;
   view: "native";
-  icon?: PageIcon;
+  icon?: PluginIcon;
   html: string;
   services?: string[];
   // Pressed, an action goes to the program as POST /local/hotkey.
@@ -167,7 +179,7 @@ export type Manifest = Base &
         apiVersion: 1;
         view: "page";
         sidebar?: false;
-        icon: PageIcon;
+        icon: PluginIcon;
         blocks: Block[];
       }
   );
@@ -180,6 +192,17 @@ export type Verified = {
   manifest: Manifest;
   source: Package;
   fingerprint: string;
+};
+// Where the signed package of a market entry is, and what it must be.
+export type Remote = { url: string; size: number; sha256: string };
+// An entry of the market. With `remote` only the manifest without its code is
+// known, as claimed by the market, which is not signed: enough to show it and
+// to look for updates. Installing takes the verified package.
+export type Offer = {
+  manifest: Manifest;
+  fingerprint: string;
+  source?: Package;
+  remote?: Remote;
 };
 export type Installed = {
   current: Verified;
@@ -235,7 +258,7 @@ function invalid(): never {
 function validateBlocks(m: Extract<Manifest, { view: "page" }>) {
   if (
     m.view !== "page" ||
-    !pageIcons.includes(m.icon) ||
+    !validIcon(m.icon) ||
     !Array.isArray(m.blocks) ||
     !m.blocks.length ||
     m.blocks.length > 12
@@ -376,7 +399,7 @@ export function validate(m: Manifest) {
       (hotkeys && !m.permissions.includes("background")) ||
       (m.services !== undefined && !validServices(m.services)) ||
       asks !== (m.services !== undefined && m.services.length > 0) ||
-      (m.icon !== undefined && !pageIcons.includes(m.icon)) ||
+      (m.icon !== undefined && !validIcon(m.icon)) ||
       typeof m.html !== "string" ||
       !m.html.trim() ||
       m.html.length > webLimit ||
@@ -412,7 +435,7 @@ export function validate(m: Manifest) {
       (m.hotkeys !== undefined && !validHotkeys(m.hotkeys)) ||
       m.permissions.includes("hotkeys") !== (m.hotkeys !== undefined) ||
       (m.network !== undefined && typeof m.network !== "boolean") ||
-      (m.icon !== undefined && !pageIcons.includes(m.icon)) ||
+      (m.icon !== undefined && !validIcon(m.icon)) ||
       typeof m.html !== "string" ||
       !m.html.trim() ||
       m.html.length > webLimit ||
@@ -420,7 +443,10 @@ export function validate(m: Manifest) {
       (m.services !== undefined && !validServices(m.services)) ||
       new Set(m.permissions).size !== m.permissions.length ||
       m.permissions.some(
-        (k) => !["storage", "services", "hotkeys", "notifications"].includes(k),
+        (k) =>
+          !["storage", "services", "hotkeys", "notifications", "sync"].includes(
+            k,
+          ),
       ) ||
       // The view may call the services the plugin publishes.
       (m.permissions.includes("services") && !m.services?.length) ||
@@ -533,10 +559,14 @@ export async function verify(source: Package): Promise<Verified> {
   const raw = await unfold(
     JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(payload)),
   );
-  if (retired.has(raw?.id)) throw new Retired("该插件已下架");
   if (raw?.view !== "web" && raw?.view !== "native" && payload.length > 49152)
     throw Error("无效插件包");
   // Legacy signed pages are decoded only after verification. Preserve source bytes.
+  return { source, manifest: admit(raw, fingerprint), fingerprint };
+}
+// Checks a manifest and whether this publisher may offer it.
+function admit(raw: any, fingerprint: string): Manifest {
+  if (retired.has(raw?.id)) throw new Retired("该插件已下架");
   const manifest = validate(
     raw?.apiVersion === 2 && raw.view === "page"
       ? { ...raw, apiVersion: 1 }
@@ -549,7 +579,48 @@ export async function verify(source: Package): Promise<Verified> {
     (fingerprint !== businessPublisher || manifest.view === "script")
   )
     throw Error("业务插件发布者不匹配");
-  return { source, manifest, fingerprint };
+  return manifest;
+}
+const code = ["html", "htmlGzip", "css", "js", "wasm"];
+export const packageLimit = 3_000_000;
+// What the market tells about a package: its manifest without the code.
+export const summary = (manifest: object) =>
+  Object.fromEntries(
+    Object.entries(manifest).filter(([k]) => !code.includes(k)),
+  );
+// Reads a market entry that names its package instead of containing it. The
+// address may be relative to that of the market.
+export function listed(entry: any, market: string): Offer {
+  const { manifest: m, fingerprint, url, size, sha256 } = entry ?? {};
+  const hash = (v: unknown) =>
+    typeof v === "string" && /^[0-9a-f]{64}$/.test(v);
+  if (
+    !keys(entry, "manifest", "fingerprint", "url", "size", "sha256") ||
+    !m ||
+    typeof m !== "object" ||
+    code.some((k) => k in m) ||
+    !hash(fingerprint) ||
+    !hash(sha256) ||
+    !Number.isSafeInteger(size) ||
+    size <= 0 ||
+    size > packageLimit ||
+    typeof url !== "string"
+  )
+    throw Error("目录条目无效");
+  const at = new URL(url, market);
+  if (at.protocol !== "https:" || at.username || at.password)
+    throw Error("目录条目无效");
+  const stub =
+    m.view === "script"
+      ? { html: "", js: "0" }
+      : m.view === "page"
+        ? {}
+        : { html: "-" };
+  return {
+    manifest: admit({ ...m, ...stub }, fingerprint),
+    fingerprint,
+    remote: { url: at.href, size, sha256 },
+  };
 }
 // Native programs run with the user's full access, so only the official
 // publisher is trusted. Test harnesses may name one more before the page
@@ -688,7 +759,11 @@ export function incompatibility(m: Manifest, t: Target) {
     return "需要 AnyPath " + range;
   return "";
 }
-export function latest(list: Verified[], target: Target, old?: Installed) {
+export function latest<T extends Offer>(
+  list: T[],
+  target: Target,
+  old?: Installed,
+) {
   return list
     .filter(
       (v) =>
@@ -700,7 +775,7 @@ export function latest(list: Verified[], target: Target, old?: Installed) {
     )
     .sort((a, b) => compare(b.manifest.version, a.manifest.version));
 }
-export function safeUpgrade(old: Installed, item: Verified) {
+export function safeUpgrade(old: Installed, item: Offer) {
   return (
     item.fingerprint === old.current.fingerprint &&
     old.current.manifest.id === item.manifest.id &&

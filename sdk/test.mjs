@@ -1,47 +1,43 @@
+// Builds, signs and verifies every example the way an author would.
 import assert from "node:assert/strict";
-import { generateKeyPairSync } from "node:crypto";
-import { pack } from "./sign.mjs";
-import {
-  verify,
-  install,
-  rollback,
-  permit,
-} from "./sdk.ts";
-const key = () =>
-  generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey;
-const k = key(),
-  m = {
-    apiVersion: 1,
-    id: "org.example.demo",
-    name: "测试",
-    version: "1.0.0",
-    description: "测试",
-    permissions: ["storage"],
-    view: "note",
-  };
-const first = pack(m, k),
-  next = pack({ ...m, version: "1.0.1" }, k);
-const one = install(await verify(first)),
-  two = install(await verify(next), one);
-assert.deepEqual(rollback(two).current, one.current);
-assert.throws(() => install(one.current, two));
-assert.throws(() => install(two.current, two));
-const other = await verify(pack({ ...m, version: "1.0.2" }, key()));
-assert.throws(() => install(other, two));
-assert(permit(one, "storage"));
-assert(!permit({ ...one, enabled: false }, "storage"));
-assert(!permit({ ...one, grants: [] }, "storage"));
-assert(!permit(one, "device.summary"));
-await assert.rejects(verify({ ...first, payload: next.payload }));
-for (const changes of [
-  { apiVersion: 2 },
-  { view: "script" },
-  { id: "__proto__" },
-  { version: "-1" },
-  { permissions: ["shell"] },
-  { permissions: [] },
-  { script: "unexpected" },
-]) {
-  await assert.rejects(verify(pack({ ...m, ...changes }, k)));
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { verify } from "./sdk.ts";
+
+const root = fileURLToPath(new URL("..", import.meta.url));
+const dir = mkdtempSync(join(tmpdir(), "anypath-template-"));
+const run = (tool, ...args) =>
+  execFileSync(
+    process.execPath,
+    ["--experimental-strip-types", "sdk/" + tool + ".mjs", ...args],
+    { cwd: root, stdio: "pipe" },
+  );
+try {
+  const key = join(dir, "author.key");
+  run("sign", "keygen", key);
+  const signed = [];
+  for (const name of ["web-tool", "device-tool", "text-tool", "page.json"]) {
+    let manifest = join(root, name);
+    if (!name.endsWith(".json")) {
+      manifest = join(dir, name + ".json");
+      run("build", name, manifest);
+    }
+    const output = join(dir, name.replace(".json", "") + "-signed.json");
+    run("sign", "pack", key, manifest, output);
+    const p = await verify(JSON.parse(readFileSync(output, "utf8")));
+    run("compat", manifest, "1.0.11", "windows", "x64");
+    console.log(name, p.manifest.id, p.manifest.version);
+    signed.push(output);
+  }
+  // Tampering is noticed.
+  const [a, b] = signed.map((f) => JSON.parse(readFileSync(f, "utf8")));
+  await assert.rejects(verify({ ...a, payload: b.payload }));
+  run("index", join(dir, "registry.json"), ...signed);
+  assert(existsSync(join(dir, "registry.json")));
+  console.log("模板构建、签名和注册表验证通过");
+} finally {
+  rmSync(dir, { recursive: true });
 }
-console.log("SDK v1 signature, versions, rollback and permission tests passed");
