@@ -14,14 +14,17 @@ export const permissions = {
   services: "访问账号内设备的服务",
   // openspec/changes/pomodoro-plugin, docs/decisions/0013.
   sync: "在账号的所有设备间同步此插件的数据，数据保存在空间服务器上",
+  // openspec/changes/sync-key, docs/decisions/0014.
+  secret: "请 AnyPath 加密保存和同步此插件的数据，插件拿不到密钥（仅客户端）",
   background: "客户端在托盘时也会运行此插件，它可以联网（仅电脑）",
   notifications: "显示和预约系统通知（仅电脑）",
   hotkeys: "注册下列全局快捷键，按下时通知此插件（仅电脑）",
 } as const;
 // Permissions of plugins that run by themselves. A native plugin may hold all
 // but background: its program receives the hotkeys (screenshot-plugin) and
-// asks for notifications (mail-plugin), its page syncs (clouds-plugin).
-const webOnly = ["sync", "background", "notifications", "hotkeys"];
+// asks for notifications (mail-plugin), its page syncs (clouds-plugin) and has
+// the host encrypt (sync-key).
+const webOnly = ["sync", "secret", "background", "notifications", "hotkeys"];
 export type Permission = keyof typeof permissions;
 export const systems = ["web", "windows", "macos", "linux", "android"] as const;
 export const architectures = ["x64", "arm64"] as const;
@@ -31,6 +34,9 @@ export type Target = {
   version: string;
 };
 type Base = {
+  locales?: Record<string, Locale>;
+  // The name in the package, when this one is translated. Never in packages.
+  original?: string;
   platforms?: Target["platform"][];
   architectures?: (typeof architectures)[number][];
   engines?: { anypath: string };
@@ -120,6 +126,38 @@ function validHotkeys(list: unknown) {
         hotkeyID.test(h.id) &&
         text(h.title, 24) &&
         !!parseHotkey(h.key),
+    )
+  );
+}
+// The manifest's words in other languages, by language tag. What is missing
+// keeps the original.
+export type Locale = {
+  name?: string;
+  description?: string;
+  changelog?: string;
+  hotkeys?: Record<string, string>;
+};
+function validLocales(all: unknown) {
+  const map = (v: unknown): v is Record<string, unknown> =>
+    !!v && typeof v === "object" && !Array.isArray(v);
+  return (
+    map(all) &&
+    Object.keys(all).length >= 1 &&
+    Object.keys(all).length <= 8 &&
+    Object.entries(all).every(
+      ([tag, words]) =>
+        /^[a-z]{2}(-[A-Z]{2})?$/.test(tag) &&
+        map(words) &&
+        keys(words, "name", "description", "changelog", "hotkeys") &&
+        (words.name === undefined || !!text(words.name, 32)) &&
+        (words.description === undefined || !!text(words.description, 280)) &&
+        (words.changelog === undefined || !!text(words.changelog, 1024)) &&
+        (words.hotkeys === undefined ||
+          (map(words.hotkeys) &&
+            Object.keys(words.hotkeys).length <= 8 &&
+            Object.entries(words.hotkeys).every(
+              ([id, title]) => hotkeyID.test(id) && !!text(title, 40),
+            ))),
     )
   );
 }
@@ -318,6 +356,7 @@ export function validate(m: Manifest) {
     "view",
     "permissions",
     "replaces",
+    "locales",
   ];
   if (
     !m ||
@@ -344,6 +383,7 @@ export function validate(m: Manifest) {
       invalid();
   }
   if (m.changelog !== undefined && !text(m.changelog, 512)) invalid();
+  if (m.locales !== undefined && !validLocales(m.locales)) invalid();
   if (
     m.replaces !== undefined &&
     (!Array.isArray(m.replaces) ||
@@ -444,9 +484,14 @@ export function validate(m: Manifest) {
       new Set(m.permissions).size !== m.permissions.length ||
       m.permissions.some(
         (k) =>
-          !["storage", "services", "hotkeys", "notifications", "sync"].includes(
-            k,
-          ),
+          ![
+            "storage",
+            "services",
+            "hotkeys",
+            "notifications",
+            "sync",
+            "secret",
+          ].includes(k),
       ) ||
       // The view may call the services the plugin publishes.
       (m.permissions.includes("services") && !m.services?.length) ||
@@ -579,7 +624,7 @@ function admit(raw: any, fingerprint: string): Manifest {
     (fingerprint !== businessPublisher || manifest.view === "script")
   )
     throw Error("业务插件发布者不匹配");
-  return manifest;
+  return localized(manifest);
 }
 const code = ["html", "htmlGzip", "css", "js", "wasm"];
 export const packageLimit = 3_000_000;
@@ -705,6 +750,36 @@ export function permit(p: Installed, k: Permission) {
     p.grants.includes(k) &&
     p.current.manifest.permissions.includes(k)
   );
+}
+
+// What a plugin is found by: its name in every language, and its ID.
+export const findable = (m: Manifest) =>
+  [
+    m.name,
+    m.original,
+    ...Object.values(m.locales ?? {}).map((l) => l.name),
+    m.id,
+  ].join(" ");
+// Words of a manifest in another language, part of the signed manifest.
+let speaking = "";
+export const speak = (language: string) => void (speaking = language);
+function localized(m: Manifest): Manifest {
+  const words = m.locales?.[speaking];
+  if (!words) return m;
+  const { hotkeys, ...rest } = words;
+  return {
+    ...m,
+    ...rest,
+    original: m.name,
+    ...("hotkeys" in m && m.hotkeys && hotkeys
+      ? {
+          hotkeys: m.hotkeys.map((h) => ({
+            ...h,
+            title: hotkeys[h.id] ?? h.title,
+          })),
+        }
+      : {}),
+  } as Manifest;
 }
 
 const semver = /^((0|[1-9]\d{0,6})\.){2}(0|[1-9]\d{0,6})$/;

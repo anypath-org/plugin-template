@@ -33,6 +33,8 @@ type AnyPathDevice = {
 };
 declare const anypath: {
   readonly apiVersion: 1;
+  /** 界面语言，页面载入时确定（1.0.12 起；更早的客户端没有这个字段，按中文处理）。 */
+  readonly language?: "zh" | "en";
   /**
    * 宿主通道接通后完成，此前发出的调用会排队。结果中 platform 为
    * windows、macos、linux、android 或 web（浏览器）；mesh 表示当前空间
@@ -72,6 +74,31 @@ declare const anypath: {
     >;
     /** 其他设备、本机的其他实例修改或清除后通知；清除后 value 为空、revision 为 0。 */
     onChange(listener: (doc: { value: string; revision: number; time: number }) => void): void;
+  };
+  /**
+   * 请客户端加密（1.0.13 起，浏览器中拒绝）。需声明 secret；setup 另需 sync。
+   * 插件拿不到任何密钥。密文只有本插件能打开。
+   */
+  readonly secret: {
+    /** 在本机加密保存的一段文字，断网可用，最多 524,288 个代码单元；没有时为空串。 */
+    get(): Promise<string>;
+    set(text: string): Promise<null>;
+    /**
+     * 确保本机有账号的同步密钥。已有时直接返回 true，否则由客户端请用户新建或
+     * 输入；用户取消时为 false。断网时报错。
+     */
+    setup(): Promise<boolean>;
+    /** 用账号的同步密钥加密，结果交给 sync.set。本机没有密钥时报错。 */
+    seal(text: string): Promise<string>;
+    /**
+     * 打开 seal 的结果。打不开（密钥已在别处更换、本机还没有密钥或内容损坏）时为
+     * null。current 为 false 表示用的是更换前的密钥，应重新加密后写回。
+     */
+    open(sealed: string): Promise<{ text: string; current: boolean } | null>;
+    /** 用用户输入的密码加密后存成文件，返回文件名；取消时为 null。 */
+    backup(text: string): Promise<string | null>;
+    /** 从备份文件取回文字；取消时为 null。 */
+    restore(): Promise<string | null>;
   };
   /**
    * 显示系统通知，或用 at（本机时间的毫秒数）预约未来 24 小时内的通知。只在
